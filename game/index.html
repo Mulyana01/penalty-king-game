@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Penalty King — Stadion Gemilang</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; background:#060a18; overflow:hidden; }
+  body { display:flex; align-items:center; justify-content:center; font-family:Verdana, Geneva, sans-serif; }
+  #wrap { position:relative; width:min(100vw, 160vh); }
+  canvas { display:block; width:100%; height:auto; background:#0a1230; border-radius:6px;
+           box-shadow:0 18px 60px rgba(0,0,0,.65); touch-action:none; cursor:crosshair; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="800"></canvas></div>
+<script>
+'use strict';
+/* ============================================================
+   PENALTY KING — STADION GEMILANG
+   A two-team penalty shootout. You shoot AND you keep goal.
+   GARUDA (you) vs SAMUDRA (CPU). 5 rounds each, sudden death,
+   early decision, top-bins bonuses, streaks, a match clock.
+   One file, canvas only, no assets, no network.
+   ============================================================ */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 800;
+
+/* ---------- seeded rng (deterministic for screenshots) ---------- */
+const params = new URLSearchParams(location.search);
+let _s = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+function rnd() { _s |= 0; _s = (_s + 0x6D2B79F5) | 0; let t = Math.imul(_s ^ (_s >>> 15), 1 | _s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
+function rr(a, b) { return a + rnd() * (b - a); }
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function dist(x1, y1, x2, y2) { const dx = x2 - x1, dy = y2 - y1; return Math.sqrt(dx * dx + dy * dy); }
+
+/* ---------- teams ---------- */
+const YOU = { name: 'GARUDA',  shirt: '#e5322d', trim: '#ffffff', skin: '#c98a5a' };
+const CPU = { name: 'SAMUDRA', shirt: '#2470e0', trim: '#ffe45e', skin: '#8a5a34' };
+
+/* ---------- goal geometry (front plane) ---------- */
+const GOAL = { x0: 372, x1: 908, top: 296, ground: 578 };
+GOAL.cx = (GOAL.x0 + GOAL.x1) / 2;
+const SPOT = { x: 640, y: 694 };           // penalty spot
+const AIM = { x0: 330, x1: 950, y0: 262, y1: 592 }; // where a shot may be aimed
+
+/* ---------- game state ---------- */
+const S = {
+  mode: 'title',            // title | aim | fly | banner | defendAim | defendFly | end
+  phase: 'shoot',           // whose kick: 'shoot' (you attack) | 'defend' (you keep)
+  round: 1,                 // 1..5, then sudden death 6,7,...
+  sudden: false,
+  youGoals: 0, cpuGoals: 0,
+  youKicks: [], cpuKicks: [],   // 'G' goal, 'X' saved/missed
+  points: 0, streak: 0, bestStreak: 0, saves: 0,
+  clock: 0,                 // match clock seconds
+  aim: { x: 640, y: 420 },
+  power: -1,                // -1 idle, else 0..100 charging
+  powerDir: 1,
+  ball: null,               // {sx,sy,tx,ty,t,dur,result}
+  keeper: { x: GOAL.cx, y: GOAL.ground, diveX: GOAL.cx, diveY: GOAL.ground, rot: 0, t: 1 },
+  banner: null,             // {text, sub, color, t}
+  shake: 0, ripple: 0, crowdExcite: 0,
+  confetti: [],
+  popup: null,              // floating score text {text,x,y,t,color}
+  defendTimer: 0, aiTarget: null, aiLean: 0,
+  endInfo: null,
+  mouseDown: false,
+};
+let lastKickOutcome = null; // for early-decision checks
+
+/* ---------- crowd (pre-rendered dots) ---------- */
+const crowd = [];
+(function buildCrowd() {
+  const cols = ['#f2c14e', '#e5322d', '#2470e0', '#f5f5f5', '#39c26d', '#ff8a5c', '#b48ce8', '#ffd9d9'];
+  for (let i = 0; i < 950; i++) {
+    crowd.push({ x: rr(28, 1252), y: rr(96, 316), r: rr(2.4, 4.6), c: cols[(rnd() * cols.length) | 0], ph: rr(0, 6.28) });
+  }
+})();
+
+/* ---------- tiny audio (after first gesture only) ---------- */
+let AC = null;
+function audio() { if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } } return AC; }
+function beep(freq, dur, type, gain) {
+  const ac = audio(); if (!ac) return;
+  try {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(gain || 0.05, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime + dur);
+  } catch (e) { /* silent */ }
+}
+function cheer() {
+  const ac = audio(); if (!ac) return;
+  try {
+    const len = ac.sampleRate * 0.5, buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len) * 0.5;
+    const src = ac.createBufferSource(); src.buffer = buf;
+    const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 900;
+    const g = ac.createGain(); g.gain.value = 0.12;
+    src.connect(f); f.connect(g); g.connect(ac.destination); src.start();
+  } catch (e) { /* silent */ }
+}
+
+/* ---------- input ---------- */
+let pointer = { x: 640, y: 420, inside: false };
+function toGame(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+cv.addEventListener('pointermove', (e) => { const p = toGame(e); pointer = p; pointer.inside = true; S.aim.x = clamp(p.x, AIM.x0, AIM.x1); S.aim.y = clamp(p.y, AIM.y0, AIM.y1); });
+cv.addEventListener('pointerdown', (e) => {
+  e.preventDefault(); audio();
+  const p = toGame(e); pointer = p; S.aim.x = clamp(p.x, AIM.x0, AIM.x1); S.aim.y = clamp(p.y, AIM.y0, AIM.y1);
+  if (S.mode === 'title') { startMatch(); return; }
+  if (S.mode === 'end') { if (S.endInfo && S.endInfo.ready) startMatch(); return; }
+  if (S.mode === 'aim') { S.mouseDown = true; S.power = 0; S.powerDir = 1; }
+});
+window.addEventListener('pointerup', () => {
+  if (S.mode === 'aim' && S.mouseDown && S.power >= 0) shoot();
+  S.mouseDown = false;
+});
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+
+/* ---------- flow ---------- */
+function startMatch() {
+  S.mode = 'aim'; S.phase = 'shoot'; S.round = 1; S.sudden = false;
+  S.youGoals = 0; S.cpuGoals = 0; S.youKicks = []; S.cpuKicks = [];
+  S.points = 0; S.streak = 0; S.bestStreak = 0; S.saves = 0; S.clock = 0;
+  S.ball = null; S.banner = null; S.popup = null; S.confetti.length = 0;
+  resetKeeper();
+  beep(880, 0.25, 'square', 0.04); setTimeout(() => beep(1320, 0.4, 'square', 0.04), 160); // whistle-ish
+}
+function resetKeeper() { S.keeper.x = GOAL.cx; S.keeper.y = GOAL.ground; S.keeper.diveX = GOAL.cx; S.keeper.diveY = GOAL.ground; S.keeper.rot = 0; S.keeper.t = 1; }
+function kicksLeft(team) { return S.sudden ? 1 : Math.max(0, 5 - (team === 'you' ? S.youKicks.length : S.cpuKicks.length)); }
+function decided() {
+  if (S.sudden) return false;
+  const yl = kicksLeft('you'), cl = kicksLeft('cpu');
+  if (S.youGoals > S.cpuGoals + cl) return 'you';
+  if (S.cpuGoals > S.youGoals + yl) return 'cpu';
+  return false;
+}
+function finishMatch(winner) {
+  S.mode = 'end';
+  let title, sub;
+  if (winner === 'you') { S.points += 200; title = 'CHAMPIONS!'; sub = 'Garuda lift the Gemilang Cup!'; }
+  else if (winner === 'cpu') { title = 'FULL TIME'; sub = 'Samudra take the cup this time.'; }
+  else { title = 'FULL TIME'; sub = 'Dead level. What a shootout!'; }
+  S.endInfo = { winner, title, sub, ready: false };
+  setTimeout(() => { if (S.endInfo) S.endInfo.ready = true; }, 700);
+  if (winner === 'you') { spawnConfetti(180); cheer(); }
+}
+function afterKick() {
+  // called when a kick's banner finishes
+  const d = decided();
+  if (S.phase === 'shoot') {
+    if (d) return finishMatch(d);
+    S.phase = 'defend'; S.mode = 'defendAim'; S.defendTimer = 0; S.aiTarget = pickAiTarget(); S.aiLean = 0;
+    resetKeeper();
+  } else {
+    if (d) return finishMatch(d);
+    if (S.sudden) {
+      if (S.youKicks[S.youKicks.length - 1] !== S.cpuKicks[S.cpuKicks.length - 1]) {
+        return finishMatch(S.youKicks[S.youKicks.length - 1] === 'G' ? 'you' : 'cpu');
+      }
+    } else if (S.round >= 5) {
+      if (S.youGoals !== S.cpuGoals) return finishMatch(S.youGoals > S.cpuGoals ? 'you' : 'cpu');
+      S.sudden = true;
+    }
+    S.round++; S.phase = 'shoot'; S.mode = 'aim'; S.power = -1;
+    resetKeeper();
+  }
+  S.ball = null;
+}
+function isTopBins(x, y) { return (x < GOAL.x0 + 150 || x > GOAL.x1 - 150) && y < GOAL.top + 92; }
+
+function shoot() {
+  const power = S.power; S.power = -1;
+  let tx = S.aim.x, ty = S.aim.y;
+  // overpowered: ball skids away from target
+  if (power > 88) { const push = (power - 88) * 7; tx += (tx - GOAL.cx) > 0 ? push : -push; ty -= push * 0.55; }
+  // keeper AI: reads the shot with an error that shrinks each round
+  const roundIdx = Math.min(S.round, 8);
+  let err = lerp(165, 58, (roundIdx - 1) / 7);
+  if (isTopBins(tx, ty)) err *= 1.3;
+  if (power < 30) err *= 0.55;                       // weak shot: keeper reads it easily
+  const gx = tx + (rnd() + rnd() + rnd() - 1.5) / 1.5 * err;
+  const gy = ty + (rnd() + rnd() + rnd() - 1.5) / 1.5 * err * 0.7;
+  S.keeper.diveX = clamp(gx, GOAL.x0 - 30, GOAL.x1 + 30);
+  S.keeper.diveY = clamp(gy, GOAL.top - 10, GOAL.ground);
+  S.keeper.t = 0;
+  const out = tx < GOAL.x0 || tx > GOAL.x1 || ty < GOAL.top;
+  let result;
+  if (out) result = 'miss';
+  else if (dist(S.keeper.diveX, S.keeper.diveY, tx, ty) < 64) result = 'saved';
+  else result = 'goal';
+  S.ball = { sx: SPOT.x, sy: SPOT.y, tx, ty, t: 0, dur: 0.42, result, topBins: !out && isTopBins(tx, ty) };
+  S.mode = 'fly';
+  beep(140, 0.12, 'triangle', 0.09);
+}
+function pickAiTarget() {
+  const zones = [
+    { x: GOAL.x0 + 60, y: GOAL.top + 55 }, { x: GOAL.x1 - 60, y: GOAL.top + 55 },
+    { x: GOAL.x0 + 70, y: GOAL.ground - 45 }, { x: GOAL.x1 - 70, y: GOAL.ground - 45 },
+    { x: GOAL.cx + rr(-70, 70), y: GOAL.ground - 40 }, { x: GOAL.cx + rr(-160, 160), y: GOAL.top + 120 },
+  ];
+  return zones[(rnd() * zones.length) | 0];
+}
+function aiShoot() {
+  const t = S.aiTarget;
+  S.ball = { sx: SPOT.x, sy: SPOT.y, tx: t.x, ty: t.y, t: 0, dur: 0.46, result: 'ai', topBins: isTopBins(t.x, t.y) };
+  S.mode = 'defendFly';
+  beep(140, 0.12, 'triangle', 0.09);
+}
+function resolveBall() {
+  const b = S.ball; if (!b) return;
+  if (S.phase === 'shoot') {
+    if (b.result === 'goal') {
+      S.youGoals++; S.youKicks.push('G');
+      S.streak++; S.bestStreak = Math.max(S.bestStreak, S.streak);
+      let pts = b.topBins ? 150 : 100;
+      if (S.streak > 1) pts += 25 * (S.streak - 1);
+      S.points += pts;
+      S.popup = { text: '+' + pts + (b.topBins ? ' TOP BINS!' : ''), x: b.tx, y: Math.max(120, b.ty - 70), t: 0, color: '#7dff8a' };
+      showBanner('GOOOL!', 'Garuda scores!', '#7dff8a');
+      S.ripple = 1; S.shake = 7; S.crowdExcite = 1; spawnConfetti(90); cheer();
+    } else if (b.result === 'saved') {
+      S.youKicks.push('X'); S.streak = 0;
+      showBanner('SAVED!', 'The Samudra keeper read it.', '#ffd34d');
+    } else {
+      S.youKicks.push('X'); S.streak = 0;
+      showBanner('OFF TARGET!', 'It flies past the post!', '#ff7b6b');
+    }
+  } else {
+    const glove = { x: S.keeper.x, y: S.keeper.y - 46 };
+    const saved = dist(glove.x, glove.y, b.tx, b.ty) < 78;
+    if (saved) {
+      S.cpuKicks.push('X'); S.saves++; S.points += 50;
+      S.popup = { text: '+50 SAVE!', x: b.tx, y: Math.max(120, b.ty - 70), t: 0, color: '#7dd8ff' };
+      showBanner('YOU SAVED IT!', 'What a stop, keeper!', '#7dd8ff');
+      S.shake = 5; S.crowdExcite = 0.7; cheer();
+    } else {
+      S.cpuGoals++; S.cpuKicks.push('G');
+      showBanner('CONCEDED', 'Samudra find the corner.', '#ff7b6b');
+    }
+  }
+  S.mode = 'banner';
+}
+function showBanner(text, sub, color) { S.banner = { text, sub, color, t: 0 }; }
+
+/* ---------- confetti ---------- */
+function spawnConfetti(n) {
+  const cols = ['#f2c14e', '#e5322d', '#2470e0', '#39c26d', '#ffffff', '#ff8a5c'];
+  for (let i = 0; i < n && S.confetti.length < 240; i++) {
+    S.confetti.push({ x: rr(300, 980), y: rr(-30, 240), vx: rr(-36, 36), vy: rr(28, 110), w: rr(5, 10), h: rr(8, 15), rot: rr(0, 6.28), vr: rr(-3, 3), c: cols[(rnd() * cols.length) | 0], life: rr(1.4, 2.6) });
+  }
+}
+
+/* ============================================================
+   DRAWING
+   ============================================================ */
+function drawStadium(t, defend) {
+  // sky
+  const sky = ctx.createLinearGradient(0, 0, 0, 330);
+  sky.addColorStop(0, '#070d2b'); sky.addColorStop(1, '#16265e');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, 330);
+  // floodlight glows
+  for (const fx of [120, 1160]) {
+    const g = ctx.createRadialGradient(fx, 46, 6, fx, 46, 190);
+    g.addColorStop(0, 'rgba(255,244,190,0.85)'); g.addColorStop(1, 'rgba(255,244,190,0)');
+    ctx.fillStyle = g; ctx.fillRect(fx - 200, -140, 400, 380);
+    ctx.fillStyle = '#1b2340'; ctx.fillRect(fx - 6, 20, 12, 74);
+    ctx.fillStyle = '#fff6c9';
+    for (let i = 0; i < 4; i++) ctx.fillRect(fx - 26 + (i % 2) * 28, 2 + ((i / 2) | 0) * 16, 22, 12);
+  }
+  // roof band
+  ctx.fillStyle = '#101a3e'; ctx.fillRect(0, 78, W, 16);
+  if (S.mode === 'title' || S.mode === 'end') {
+    ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 21px Verdana'; ctx.textAlign = 'center';
+    ctx.fillText('★  S T A D I O N   G E M I L A N G  ★', W / 2, 66);
+  }
+  // crowd
+  ctx.fillStyle = '#0d1533'; ctx.fillRect(0, 94, W, 226);
+  const excite = S.crowdExcite;
+  for (const c of crowd) {
+    const bounce = Math.abs(Math.sin(t * (2.1 + excite * 3.4) + c.ph)) * (2.4 + excite * 7);
+    ctx.fillStyle = c.c;
+    ctx.globalAlpha = 0.55 + 0.45 * Math.abs(Math.sin(c.ph));
+    ctx.beginPath(); ctx.arc(c.x, c.y - bounce, c.r, 0, 6.2832); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // ad boards
+  ctx.fillStyle = defend ? '#0e4d2e' : '#123a8f'; ctx.fillRect(0, 320, W, 34);
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 19px Verdana';
+  const boards = defend ? 'SOUTH END  •  GEMILANG CUP  •  SOUTH END  •  GEMILANG CUP' : 'PENALTY KING  •  GEMILANG CUP  •  PENALTY KING  •  GEMILANG CUP';
+  ctx.fillText(boards, W / 2, 344);
+}
+function drawPitch() {
+  const g = ctx.createLinearGradient(0, 354, 0, H);
+  g.addColorStop(0, '#2f9e4f'); g.addColorStop(1, '#1d7038');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.moveTo(150, 354); ctx.lineTo(1130, 354); ctx.lineTo(1330, H); ctx.lineTo(-50, H); ctx.closePath(); ctx.fill();
+  // mowing stripes (horizontal perspective bands)
+  ctx.save();
+  ctx.beginPath(); ctx.moveTo(150, 354); ctx.lineTo(1130, 354); ctx.lineTo(1330, H); ctx.lineTo(-50, H); ctx.closePath(); ctx.clip();
+  for (let i = 0; i < 7; i++) {
+    if (i % 2) continue;
+    const y0 = 354 + i * 66, y1 = y0 + 66;
+    ctx.fillStyle = 'rgba(255,255,255,0.07)'; ctx.fillRect(0, y0, W, y1 - y0);
+  }
+  // penalty box lines
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(268, 800); ctx.lineTo(392, 560); ctx.lineTo(888, 560); ctx.lineTo(1012, 800); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(452, 800); ctx.lineTo(520, 640); ctx.lineTo(760, 640); ctx.lineTo(828, 800); ctx.stroke();
+  ctx.beginPath(); ctx.arc(SPOT.x, SPOT.y + 26, 66, 0.25, Math.PI - 0.25); ctx.stroke(); // the D (squashed)
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(SPOT.x, SPOT.y, 5, 0, 6.2832); ctx.fill();
+  ctx.restore();
+}
+function drawGoal(t, defend) {
+  const { x0, x1, top, ground } = GOAL;
+  const dx = 44, dy = -30; // net depth
+  const rip = S.ripple > 0 ? Math.sin(t * 46) * 7 * S.ripple : 0;
+  // net back + sides
+  ctx.fillStyle = 'rgba(210,225,255,0.16)';
+  ctx.beginPath();
+  ctx.moveTo(x0, top); ctx.lineTo(x1, top); ctx.lineTo(x1, ground); ctx.lineTo(x0, ground); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(220,232,255,0.4)'; ctx.lineWidth = 1.4;
+  for (let x = x0 + 16; x < x1; x += 27) { ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x + rip * ((x % 54) / 54), ground); ctx.stroke(); }
+  for (let y = top + 14; y < ground; y += 24) { ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y + rip * 0.4); ctx.stroke(); }
+  // depth edges
+  ctx.strokeStyle = 'rgba(200,215,245,0.55)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x0, top); ctx.lineTo(x0 + dx, top + dy); ctx.lineTo(x1 + dx, top + dy); ctx.lineTo(x1, top); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x0 + dx, top + dy); ctx.lineTo(x0 + dx, ground + dy + 26); ctx.lineTo(x0, ground); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x1 + dx, top + dy); ctx.lineTo(x1 + dx, ground + dy + 26); ctx.lineTo(x1, ground); ctx.stroke();
+  // posts
+  ctx.strokeStyle = defend ? '#ffe45e' : '#ffffff'; ctx.lineWidth = 9; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x0, ground); ctx.lineTo(x0, top); ctx.lineTo(x1, top); ctx.lineTo(x1, ground); ctx.stroke();
+  ctx.lineCap = 'butt';
+}
+function drawPlayer(x, y, s, team, opts) {
+  opts = opts || {};
+  const legSwing = opts.legSwing || 0;
+  ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
+  if (opts.rot) ctx.rotate(opts.rot);
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(0, 2, 26, 7, 0, 0, 6.2832); ctx.fill();
+  // legs
+  ctx.strokeStyle = '#20242e'; ctx.lineWidth = 7; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-4, -34); ctx.lineTo(-9, -2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(4, -34); ctx.lineTo(9 + legSwing * 16, -2 - Math.abs(legSwing) * 10); ctx.stroke();
+  // shorts
+  ctx.fillStyle = opts.shorts || '#20242e'; ctx.fillRect(-13, -46, 26, 15);
+  // body (shirt)
+  ctx.fillStyle = team.shirt; ctx.fillRect(-14, -76, 28, 33);
+  ctx.fillStyle = team.trim; ctx.fillRect(-14, -76, 28, 5);
+  // arms
+  ctx.strokeStyle = team.shirt; ctx.lineWidth = 6;
+  const arm = opts.armSwing || 0;
+  ctx.beginPath(); ctx.moveTo(-13, -70); ctx.lineTo(-22, -48 + arm * 6); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(13, -70); ctx.lineTo(22, -48 - arm * 6); ctx.stroke();
+  // head
+  ctx.fillStyle = team.skin; ctx.beginPath(); ctx.arc(0, -88, 11, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = '#191919'; ctx.beginPath(); ctx.arc(0, -93, 11, 3.4, 6.0); ctx.fill();
+  ctx.restore(); ctx.lineCap = 'butt';
+}
+function drawKeeper(t, defend) {
+  const k = S.keeper;
+  const team = defend ? YOU : CPU;
+  ctx.save(); ctx.translate(k.x, k.y); ctx.rotate(k.rot);
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(0, 4 - (k.y - GOAL.ground > 2 ? 0 : 0), 30, 8, 0, 0, 6.2832); ctx.fill();
+  // legs
+  ctx.strokeStyle = '#151515'; ctx.lineWidth = 8; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-5, -40); ctx.lineTo(-13, -2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(5, -40); ctx.lineTo(13, -2); ctx.stroke();
+  // body — keeper jersey (bright)
+  ctx.fillStyle = defend ? '#ffd34d' : '#39c26d'; ctx.fillRect(-17, -88, 34, 50);
+  ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.font = 'bold 20px Verdana'; ctx.textAlign = 'center'; ctx.fillText('1', 0, -54);
+  // arms up/out (ready or diving)
+  ctx.strokeStyle = defend ? '#ffd34d' : '#39c26d'; ctx.lineWidth = 8;
+  ctx.beginPath(); ctx.moveTo(-15, -80); ctx.lineTo(-34, -96); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(15, -80); ctx.lineTo(34, -96); ctx.stroke();
+  // gloves
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(-36, -98, 8, 0, 6.2832); ctx.arc(36, -98, 8, 0, 6.2832); ctx.fill();
+  // head
+  ctx.fillStyle = team.skin; ctx.beginPath(); ctx.arc(0, -102, 12, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = '#191919'; ctx.beginPath(); ctx.arc(0, -108, 12, 3.4, 6.0); ctx.fill();
+  ctx.restore(); ctx.lineCap = 'butt';
+}
+function drawBall(x, y, r, spin) {
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.beginPath(); ctx.ellipse(x, y + r * 0.95, r * 0.95, r * 0.3, 0, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = '#16181f';
+  const a = spin || 0;
+  for (let i = 0; i < 5; i++) {
+    const ang = a + i * 1.2566;
+    ctx.beginPath(); ctx.arc(x + Math.cos(ang) * r * 0.55, y + Math.sin(ang) * r * 0.55, r * 0.21, 0, 6.2832); ctx.fill();
+  }
+  ctx.beginPath(); ctx.arc(x, y, r * 0.24, 0, 6.2832); ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.25)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.stroke();
+}
+function drawTeamLines(t) {
+  // both squads watching from the sides of the box — two teams on the pitch
+  for (let i = 0; i < 4; i++) {
+    drawPlayer(196 - i * 6, 640 + i * 40, 0.62, YOU, { armSwing: Math.sin(t * 2 + i) * 0.4 });
+    drawPlayer(1084 + i * 6, 640 + i * 40, 0.62, CPU, { armSwing: Math.sin(t * 2 + i + 2) * 0.4 });
+  }
+}
+function drawScoreboard(t) {
+  ctx.fillStyle = 'rgba(5,10,28,0.88)';
+  roundRect(348, 12, 584, 76, 12); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,211,77,0.7)'; ctx.lineWidth = 2; roundRect(348, 12, 584, 76, 12); ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff6b64'; ctx.font = 'bold 25px Verdana'; ctx.fillText('GARUDA', 452, 47);
+  ctx.fillStyle = '#7db4ff'; ctx.fillText('SAMUDRA', 828, 47);
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 34px Verdana';
+  ctx.fillText(S.youGoals + ' — ' + S.cpuGoals, 640, 52);
+  // clock
+  const mm = String(Math.floor(S.clock / 60)).padStart(2, '0'), ss = String(Math.floor(S.clock % 60)).padStart(2, '0');
+  ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 19px Verdana'; ctx.fillText(mm + ':' + ss, 640, 78);
+  // kick pips
+  pipRow(388, 66, S.youKicks, '#e5322d');
+  pipRow(892, 66, S.cpuKicks, '#2470e0');
+  // points
+  ctx.textAlign = 'left'; ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 21px Verdana';
+  ctx.fillText('PTS ' + S.points, 24, 44);
+  ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.font = '15px Verdana';
+  const phaseTxt = S.sudden ? 'SUDDEN DEATH' : 'KICK ' + Math.min(S.round, 5) + ' OF 5';
+  ctx.fillText(phaseTxt, 24, 68);
+  ctx.fillText(S.phase === 'shoot' ? 'YOUR SHOT' : 'YOUR SAVE', 24, 88);
+  if (S.streak > 1) { ctx.fillStyle = '#7dff8a'; ctx.font = 'bold 17px Verdana'; ctx.fillText('STREAK ×' + S.streak, 1130, 44); }
+}
+function pipRow(x, y, kicks, color) {
+  for (let i = 0; i < 5; i++) {
+    const px = x + (x < 640 ? i * 22 : -i * 22);
+    ctx.beginPath(); ctx.arc(px, y, 8, 0, 6.2832);
+    if (i < kicks.length) { ctx.fillStyle = kicks[i] === 'G' ? '#39c26d' : '#e5322d'; ctx.fill(); }
+    else { ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 2; ctx.stroke(); }
+  }
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function drawAimAndPower(t) {
+  if (S.mode !== 'aim') return;
+  const sway = Math.sin(t * 2.2) * 3;
+  const ax = S.aim.x + sway, ay = S.aim.y + Math.cos(t * 1.7) * 2;
+  const top = isTopBins(S.aim.x, S.aim.y);
+  ctx.strokeStyle = top ? '#ffd34d' : '#ffffff'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(ax, ay, 20 + Math.sin(t * 5) * 2, 0, 6.2832); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(ax - 30, ay); ctx.lineTo(ax - 10, ay); ctx.moveTo(ax + 10, ay); ctx.lineTo(ax + 30, ay);
+  ctx.moveTo(ax, ay - 30); ctx.lineTo(ax, ay - 10); ctx.moveTo(ax, ay + 10); ctx.lineTo(ax, ay + 30); ctx.stroke();
+  if (top) { ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 15px Verdana'; ctx.textAlign = 'center'; ctx.fillText('TOP BINS +50', ax, ay < 400 ? ay + 56 : ay - 42); }
+  // hint + power
+  ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.font = 'bold 19px Verdana'; ctx.textAlign = 'center';
+  ctx.fillText('Aim with mouse / touch — HOLD to charge power, RELEASE to shoot!', 640, 776);
+  if (S.power >= 0) {
+    ctx.fillStyle = 'rgba(5,10,28,0.85)'; roundRect(490, 716, 300, 22, 10); ctx.fill();
+    const p = S.power / 100;
+    ctx.fillStyle = S.power > 88 ? '#e5322d' : (S.power > 60 ? '#ffd34d' : '#39c26d');
+    roundRect(494, 720, 292 * p, 14, 7); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 14px Verdana'; ctx.fillText('POWER', 640, 710);
+  }
+}
+function drawDefendHint(t) {
+  if (S.mode !== 'defendAim') return;
+  ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.font = 'bold 19px Verdana'; ctx.textAlign = 'center';
+  ctx.fillText('You are the keeper! MOVE to guard the goal — the shot is coming…', 640, 776);
+  // glove cursor at pointer
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.beginPath(); ctx.arc(pointer.x, pointer.y, 17, 0, 6.2832); ctx.fill();
+  ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(pointer.x, pointer.y, 24 + Math.sin(t * 5) * 2, 0, 6.2832); ctx.stroke();
+}
+function drawBannerNow(t) {
+  const b = S.banner; if (!b) return;
+  const pop = b.t < 0.18 ? (0.6 + 2.2 * b.t) : 1;
+  ctx.save(); ctx.translate(640, 218); ctx.scale(pop, pop);
+  ctx.fillStyle = 'rgba(5,10,28,0.72)'; roundRect(-330, -52, 660, 104, 18); ctx.fill();
+  ctx.strokeStyle = b.color; ctx.lineWidth = 3; roundRect(-330, -52, 660, 104, 18); ctx.stroke();
+  ctx.fillStyle = b.color; ctx.font = 'bold 54px Verdana'; ctx.textAlign = 'center';
+  ctx.fillText(b.text, 0, 8);
+  ctx.fillStyle = '#ffffff'; ctx.font = '19px Verdana'; ctx.fillText(b.sub, 0, 38);
+  ctx.restore();
+}
+function drawConfetti(dt) {
+  for (const c of S.confetti) {
+    ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.rot);
+    ctx.fillStyle = c.c; ctx.globalAlpha = clamp(c.life, 0, 1);
+    ctx.fillRect(-c.w / 2, -c.h / 2, c.w, c.h); ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawPopup() {
+  const p = S.popup; if (!p) return;
+  ctx.fillStyle = p.color; ctx.font = 'bold 30px Verdana'; ctx.textAlign = 'center';
+  ctx.globalAlpha = clamp(1.4 - p.t, 0, 1);
+  ctx.fillText(p.text, p.x, p.y - p.t * 44);
+  ctx.globalAlpha = 1;
+}
+
+function drawTitle(t) {
+  drawStadium(t, false); drawPitch(); drawGoal(t, false);
+  drawTeamLines(t);
+  drawKeeper(t, false);
+  drawPlayer(548, 712, 1.05, YOU, { armSwing: Math.sin(t * 2) * 0.3 });
+  drawBall(SPOT.x, SPOT.y, 25, t * 0.7);
+  // title typography
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(5,10,28,0.55)'; roundRect(240, 108, 800, 160, 24); ctx.fill();
+  const grad = ctx.createLinearGradient(0, 130, 0, 215);
+  grad.addColorStop(0, '#fff3b0'); grad.addColorStop(0.55, '#ffd34d'); grad.addColorStop(1, '#e08a00');
+  ctx.fillStyle = grad; ctx.font = 'bold 84px Verdana';
+  ctx.fillText('PENALTY KING', 640, 198);
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 26px Verdana';
+  ctx.fillText('—  S T A D I O N   G E M I L A N G  —', 640, 240);
+  ctx.font = 'bold 18px Verdana';
+  ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(5,10,28,0.85)';
+  const line1 = 'A two-team penalty shootout: take 5 kicks, then guard your own goal.';
+  const line2 = 'Top corners pay bonus points. Streaks pay more. The cup is waiting.';
+  ctx.strokeText(line1, 640, 292); ctx.fillStyle = '#ffffff'; ctx.fillText(line1, 640, 292);
+  ctx.strokeText(line2, 640, 318); ctx.fillText(line2, 640, 318);
+  // vs panel
+  ctx.fillStyle = YOU.shirt; roundRect(452, 356, 168, 44, 10); ctx.fill();
+  ctx.fillStyle = CPU.shirt; roundRect(660, 356, 168, 44, 10); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 22px Verdana';
+  ctx.fillText('GARUDA', 536, 386); ctx.fillText('SAMUDRA', 744, 386);
+  ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 24px Verdana'; ctx.fillText('VS', 640, 387);
+  // play prompt
+  const pulse = 0.75 + 0.25 * Math.sin(t * 4);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 30px Verdana';
+  ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(5,10,28,0.9)';
+  ctx.strokeText('▶  CLICK TO PLAY  ◀', 640, 776);
+  ctx.fillText('▶  CLICK TO PLAY  ◀', 640, 776);
+  ctx.globalAlpha = 1;
+}
+function ratingTitle() {
+  if (S.endInfo && S.endInfo.winner === 'you' && S.points >= 800) return 'LEGENDA STADION';
+  if (S.points >= 650) return 'RAJA PENALTI';
+  if (S.points >= 450) return 'BINTANG LAPANGAN';
+  if (S.points >= 250) return 'PENENDANG MUDA';
+  return 'PEMANASAN DULU';
+}
+function drawEnd(t) {
+  drawStadium(t, false); drawPitch(); drawGoal(t, false);
+  drawTeamLines(t);
+  ctx.fillStyle = 'rgba(5,10,28,0.82)'; roundRect(290, 128, 700, 470, 22); ctx.fill();
+  ctx.strokeStyle = '#ffd34d'; ctx.lineWidth = 3; roundRect(290, 128, 700, 470, 22); ctx.stroke();
+  ctx.textAlign = 'center';
+  const e = S.endInfo;
+  ctx.fillStyle = e.winner === 'you' ? '#7dff8a' : '#ffffff'; ctx.font = 'bold 56px Verdana';
+  ctx.fillText(e.title, 640, 208);
+  ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.font = '20px Verdana'; ctx.fillText(e.sub, 640, 244);
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 64px Verdana';
+  ctx.fillText(S.youGoals + ' — ' + S.cpuGoals, 640, 330);
+  ctx.font = 'bold 21px Verdana'; ctx.fillStyle = '#ff6b64';
+  ctx.fillText('GARUDA', 480, 330); ctx.fillStyle = '#7db4ff'; ctx.fillText('SAMUDRA', 800, 330);
+  ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 30px Verdana';
+  ctx.fillText('POINTS  ' + S.points, 640, 396);
+  ctx.fillStyle = '#ffffff'; ctx.font = '20px Verdana';
+  ctx.fillText('Best streak: ' + S.bestStreak + '   •   Saves: ' + S.saves + '   •   Time: ' + String(Math.floor(S.clock / 60)).padStart(2, '0') + ':' + String(Math.floor(S.clock % 60)).padStart(2, '0'), 640, 436);
+  ctx.fillStyle = '#ffd34d'; ctx.font = 'bold 25px Verdana';
+  ctx.fillText('★ ' + ratingTitle() + ' ★', 640, 482);
+  if (e.ready) {
+    const pulse = 0.75 + 0.25 * Math.sin(t * 4);
+    ctx.globalAlpha = pulse; ctx.fillStyle = '#ffd34d'; roundRect(505, 516, 270, 48, 12); ctx.fill(); ctx.globalAlpha = 1;
+    ctx.fillStyle = '#221a00'; ctx.font = 'bold 22px Verdana'; ctx.fillText('PLAY AGAIN', 640, 549);
+  }
+}
+function drawScene(t) {
+  const defend = S.phase === 'defend';
+  ctx.save();
+  if (S.shake > 0.2) ctx.translate(rr(-S.shake, S.shake) * 0.6, rr(-S.shake, S.shake) * 0.6);
+  drawStadium(t, defend);
+  drawPitch();
+  drawGoal(t, defend);
+  drawTeamLines(t);
+  // keeper (in defend mode, the keeper follows the player's glove)
+  drawKeeper(t, defend);
+  // shooter
+  const shooterTeam = defend ? CPU : YOU;
+  const swinging = (S.mode === 'fly' || S.mode === 'defendFly') && S.ball ? clamp(S.ball.t * 2.4, 0, 1) : 0;
+  drawPlayer(548, 712, 1.05, shooterTeam, { legSwing: swinging, armSwing: Math.sin(t * 2.2) * 0.25 });
+  // ball
+  if (S.ball) {
+    const b = S.ball, k = clamp(b.t, 0, 1);
+    const bx = lerp(b.sx, b.tx, k), by = lerp(b.sy, b.ty, k) - Math.sin(k * Math.PI) * 26;
+    drawBall(bx, by, lerp(25, 11, k), k * 9);
+    if (b.result === 'goal' || (b.result === 'ai' && S.phase === 'defend' && b.t >= 1)) { /* in net */ }
+  } else {
+    drawBall(SPOT.x, SPOT.y, 25, 0);
+  }
+  drawConfetti(0);
+  ctx.restore();
+  drawScoreboard(t);
+  drawAimAndPower(t);
+  drawDefendHint(t);
+  drawBannerNow(t);
+  drawPopup();
+}
+
+/* ============================================================
+   UPDATE
+   ============================================================ */
+let lastTs = 0, elapsed = 0;
+function update(dt) {
+  elapsed += dt;
+  if (S.mode !== 'title' && S.mode !== 'end') S.clock += dt;
+  if (S.crowdExcite > 0) S.crowdExcite = Math.max(0, S.crowdExcite - dt * 0.5);
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 14);
+  if (S.ripple > 0) S.ripple = Math.max(0, S.ripple - dt * 1.4);
+  // confetti physics
+  for (let i = S.confetti.length - 1; i >= 0; i--) {
+    const c = S.confetti[i];
+    c.x += c.vx * dt; c.y += c.vy * dt; c.vy += 60 * dt; c.rot += c.vr * dt; c.life -= dt;
+    if (c.life <= 0 || c.y > 640) S.confetti.splice(i, 1);
+  }
+  if (S.popup) { S.popup.t += dt; if (S.popup.t > 1.5) S.popup = null; }
+  if (S.banner) { S.banner.t += dt; if (S.banner.t > 1.25 && (S.mode === 'banner')) { S.banner = null; afterKick(); } }
+  // power charge
+  if (S.mode === 'aim' && S.mouseDown && S.power >= 0) {
+    S.power += S.powerDir * dt * 95;
+    if (S.power >= 100) { S.power = 100; S.powerDir = -1; }
+    if (S.power <= 0) { S.power = 0; S.powerDir = 1; }
+  }
+  // keeper dive animation
+  const k = S.keeper;
+  if (k.t < 1) {
+    k.t = Math.min(1, k.t + dt / 0.34);
+    const e = 1 - Math.pow(1 - k.t, 2);
+    k.x = lerp(GOAL.cx, k.diveX, e);
+    k.y = lerp(GOAL.ground, Math.max(GOAL.top + 66, k.diveY + 40), e);
+    k.rot = clamp((k.diveX - GOAL.cx) / 320, -1, 1) * 1.15 * e;
+  }
+  // defend: keeper follows glove (pointer)
+  if (S.mode === 'defendAim' || S.mode === 'defendFly') {
+    k.x = clamp(pointer.x, GOAL.x0 - 10, GOAL.x1 + 10);
+    k.y = clamp(pointer.y + 46, GOAL.top + 70, GOAL.ground + 6);
+    k.rot = clamp((pointer.x - GOAL.cx) / 900, -0.4, 0.4);
+    if (S.mode === 'defendAim') {
+      S.defendTimer += dt;
+      S.aiLean = S.defendTimer > 0.55 ? clamp((S.aiTarget.x - GOAL.cx) / 400, -1, 1) * 0.35 : 0;
+      if (S.defendTimer > 1.05) aiShoot();
+    }
+  }
+  // ball flight
+  if ((S.mode === 'fly' || S.mode === 'defendFly') && S.ball) {
+    S.ball.t += dt / S.ball.dur;
+    if (S.ball.t >= 1) { S.ball.t = 1; resolveBall(); }
+  }
+}
+function frame(ts) {
+  const dt = Math.min(0.05, lastTs ? (ts - lastTs) / 1000 : 0.016);
+  lastTs = ts;
+  update(dt);
+  ctx.clearRect(0, 0, W, H);
+  if (S.mode === 'title') drawTitle(elapsed);
+  else if (S.mode === 'end') { drawEnd(elapsed); }
+  else drawScene(elapsed);
+  requestAnimationFrame(frame);
+}
+
+/* ---------- deterministic screenshot scenes (?shot=) ---------- */
+function applyShotMode() {
+  const shot = params.get('shot');
+  if (!shot) return;
+  if (shot === 'start') { S.mode = 'title'; return; }
+  // common mid-match state
+  S.youGoals = 2; S.cpuGoals = 1; S.youKicks = ['G', 'G']; S.cpuKicks = ['G', 'X'];
+  S.round = 3; S.points = 385; S.streak = 2; S.bestStreak = 2; S.clock = 74; S.saves = 1;
+  if (shot === 'play') {
+    S.mode = 'aim'; S.phase = 'shoot'; S.aim.x = GOAL.x0 + 92; S.aim.y = GOAL.top + 52;
+    pointer.x = S.aim.x; pointer.y = S.aim.y;
+  } else if (shot === 'goal') {
+    S.mode = 'banner'; S.phase = 'shoot';
+    S.youGoals = 3; S.youKicks = ['G', 'G', 'G'];
+    S.ball = { sx: SPOT.x, sy: SPOT.y, tx: GOAL.x0 + 92, ty: GOAL.top + 52, t: 1, dur: 0.42, result: 'goal', topBins: true };
+    S.keeper.diveX = GOAL.x1 - 90; S.keeper.diveY = GOAL.ground - 60; S.keeper.t = 1;
+    S.keeper.x = S.keeper.diveX; S.keeper.y = GOAL.ground - 10; S.keeper.rot = 1.05;
+    S.popup = { text: '+175 TOP BINS!', x: 330, y: 700, t: 0.4, color: '#7dff8a' };
+    S.points = 560;
+    showBanner('GOOOL!', 'Garuda scores!', '#7dff8a');
+    S.banner.t = 0.35; S.ripple = 0.9; S.crowdExcite = 1;
+    spawnConfetti(110);
+  } else if (shot === 'end') {
+    S.youGoals = 4; S.cpuGoals = 3; S.youKicks = ['G', 'G', 'X', 'G', 'G']; S.cpuKicks = ['G', 'X', 'G', 'G', 'X'];
+    S.points = 725; S.bestStreak = 3; S.saves = 2; S.clock = 163;
+    S.endInfo = { winner: 'you', title: 'CHAMPIONS!', sub: 'Garuda lift the Gemilang Cup!', ready: true };
+    S.mode = 'end';
+    spawnConfetti(120);
+  }
+}
+applyShotMode();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
